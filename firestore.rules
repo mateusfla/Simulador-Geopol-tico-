@@ -2,17 +2,16 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Pillar 0: Global default-deny catch-all
+    // Default-deny catch-all.
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Boot connection probe used solely by getDocFromServer startup check
+    // Boot connection probe used solely by getDocFromServer startup check.
     match /test/connection {
       allow get: if true;
     }
 
-    // --- GLOBAL HARDENED HELPERS ---
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -51,7 +50,6 @@ service cloud.firestore {
         && get(roomPath(roomId)).data.hostUid == request.auth.uid;
     }
 
-    // --- VALIDATION BLUEPRINTS (No existing()/diff() inside helpers) ---
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'activeRoomId', 'createdAt', 'updatedAt'])
@@ -159,9 +157,6 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // --- COLLECTIONS ---
-
-    // 1. User profiles: Strict PII isolation, no blanket list
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
       allow list: if false;
@@ -188,7 +183,6 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Simulation Rooms: Shared state guarded by membership + atomic invite join
     match /rooms/{roomId} {
       allow get: if isSignedIn() && isValidId(roomId) && (request.auth.uid in existing().memberUids || isAdmin());
       allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
@@ -209,17 +203,19 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
-          // Tier 1 (Host or Member state synchronization)
+          // Existing members may synchronize simulation data, but cannot grant room access.
           (
             request.auth.uid in existing().memberUids
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'countryName', 'cycleLabel', 'memberUids', 'stateSnapshot', 'updatedAt'])
+            && incoming().memberUids == existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'countryName', 'cycleLabel', 'stateSnapshot', 'updatedAt'])
           ) ||
-          // Tier 2 (Joining room atomically via pending invite claim)
+          // Joining is permitted only as one new member through a pending invite claim.
           (
             !(request.auth.uid in existing().memberUids)
             && request.auth.uid in incoming().memberUids
             && incoming().memberUids.hasAll(existing().memberUids)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'stateSnapshot', 'lastClaimedInviteCode', 'updatedAt'])
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastClaimedInviteCode', 'updatedAt'])
             && 'lastClaimedInviteCode' in incoming()
             && exists(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode))
             && get(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode)).data.status == 'pending'
@@ -229,7 +225,6 @@ service cloud.firestore {
         );
       allow delete: if isSignedIn() && isValidId(roomId) && (existing().hostUid == request.auth.uid || isAdmin());
 
-      // 2a. Archival News Database subcollection (Master Gate via parent room)
       match /news/{articleId} {
         allow get: if isSignedIn() && isValidId(articleId) && (isRoomMember(roomId) || isAdmin());
         allow list: if isSignedIn() && resource.data.roomId == roomId && isRoomMember(roomId);
@@ -256,7 +251,6 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(articleId) && (isRoomHost(roomId) || isAdmin());
       }
 
-      // 2b. National Laws subcollection (Master Gate via parent room)
       match /laws/{lawId} {
         allow get: if isSignedIn() && isValidId(lawId) && (isRoomMember(roomId) || isAdmin());
         allow list: if isSignedIn() && resource.data.roomId == roomId && isRoomMember(roomId);
@@ -283,11 +277,8 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(lawId) && (isRoomHost(roomId) || isAdmin());
       }
 
-      // 2c. Room Invites subcollection (Master Gate + Terminal State Lock + Atomic Room Join)
       match /invites/{inviteCode} {
-        // Targeted single-document get allows verified invited user to inspect pending invite before joining
         allow get: if isSignedIn() && isValidId(inviteCode) && (isRoomMember(roomId) || existing().status == 'pending' || isAdmin());
-        // Outsiders cannot scrape/list all invites
         allow list: if isSignedIn() && resource.data.roomId == roomId && resource.data.createdByUid == request.auth.uid;
         allow create: if isSignedIn()
           && isValidId(inviteCode)
@@ -310,16 +301,13 @@ service cloud.firestore {
           && (
             isAdmin() ||
             (
-              // Terminal state lock: once accepted or revoked, non-admin updates are rejected
               existing().status == 'pending' && (
-                // Action: Claim invite (atomic with adding self to room memberUids)
                 (
                   incoming().status == 'accepted'
                   && incoming().claimedByUid == request.auth.uid
                   && request.auth.uid in getAfter(roomPath(roomId)).data.memberUids
                   && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimedByUid', 'updatedAt'])
                 ) ||
-                // Action: Revoke invite by room member/creator
                 (
                   incoming().status == 'revoked'
                   && isRoomMember(roomId)
