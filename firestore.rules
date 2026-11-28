@@ -1,0 +1,335 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Boot connection probe used solely by getDocFromServer startup check
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'mateuschevelle@gmail.com';
+    }
+
+    function roomPath(roomId) {
+      return /databases/$(database)/documents/rooms/$(roomId);
+    }
+
+    function isRoomMember(roomId) {
+      return isValidId(roomId)
+        && exists(roomPath(roomId))
+        && request.auth.uid in get(roomPath(roomId)).data.memberUids;
+    }
+
+    function isRoomHost(roomId) {
+      return isValidId(roomId)
+        && exists(roomPath(roomId))
+        && get(roomPath(roomId)).data.hostUid == request.auth.uid;
+    }
+
+    // --- VALIDATION BLUEPRINTS (No existing()/diff() inside helpers) ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'activeRoomId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && (!('activeRoomId' in data) || isValidId(data.activeRoomId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoom(data) {
+      return data.keys().hasAll([
+          'roomId', 'title', 'hostUid', 'hostName', 'countryName',
+          'cycleLabel', 'memberUids', 'stateSnapshot', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId', 'title', 'hostUid', 'hostName', 'countryName',
+          'cycleLabel', 'memberUids', 'stateSnapshot', 'lastClaimedInviteCode', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.roomId) && data.roomId.size() >= 3
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80
+        && data.countryName is string && data.countryName.size() >= 1 && data.countryName.size() <= 60
+        && data.cycleLabel is string && data.cycleLabel.size() >= 1 && data.cycleLabel.size() <= 60
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 25
+        && data.memberUids[0] is string && data.memberUids[0].size() <= 128
+        && data.stateSnapshot is map && data.stateSnapshot.keys().size() <= 40
+        && (!('lastClaimedInviteCode' in data) || (isValidId(data.lastClaimedInviteCode) && data.lastClaimedInviteCode.size() >= 4 && data.lastClaimedInviteCode.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNewsArchive(data) {
+      return data.keys().hasAll([
+          'id', 'roomId', 'authorUid', 'referenceCode', 'storyArc',
+          'title', 'category', 'publishedLabel', 'sourceDesk', 'summary', 'body', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'roomId', 'authorUid', 'referenceCode', 'storyArc',
+          'title', 'category', 'publishedLabel', 'sourceDesk', 'summary', 'body',
+          'subheadline', 'chapterNumber', 'paragraphs', 'citedReferences', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.roomId)
+        && isValidId(data.authorUid)
+        && data.referenceCode is string && data.referenceCode.size() >= 3 && data.referenceCode.size() <= 24
+        && data.storyArc is string && data.storyArc.size() >= 1 && data.storyArc.size() <= 100
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 220
+        && data.category in ['Economia', 'Institucional', 'Diplomacia', 'Sociedade']
+        && data.publishedLabel is string && data.publishedLabel.size() >= 1 && data.publishedLabel.size() <= 80
+        && data.sourceDesk is string && data.sourceDesk.size() >= 1 && data.sourceDesk.size() <= 100
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 6000
+        && (!('subheadline' in data) || (data.subheadline is string && data.subheadline.size() <= 260))
+        && (!('chapterNumber' in data) || (data.chapterNumber is int && data.chapterNumber >= 1 && data.chapterNumber <= 999))
+        && (!('paragraphs' in data) || (
+          data.paragraphs is list && data.paragraphs.size() >= 1 && data.paragraphs.size() <= 10 && data.paragraphs[0] is string
+        ))
+        && (!('citedReferences' in data) || (
+          data.citedReferences is list && data.citedReferences.size() <= 10
+        ))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNationalLaw(data) {
+      return data.keys().hasAll([
+          'id', 'roomId', 'code', 'title', 'status', 'progressPercent', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'roomId', 'code', 'title', 'status', 'progressPercent',
+          'category', 'summary', 'updatedByUid', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.roomId)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 180
+        && data.status in ['vigente', 'em-tramitacao', 'aguardando-sancao', 'revogada', 'vetada']
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && (!('category' in data) || (data.category is string && data.category.size() <= 60))
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 800))
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomInvite(data) {
+      return data.keys().hasAll([
+          'code', 'roomId', 'seatId', 'officeTitle', 'inviteeName',
+          'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'roomId', 'seatId', 'officeTitle', 'inviteeName',
+          'status', 'createdByUid', 'claimedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.code) && data.code.size() >= 4 && data.code.size() <= 40
+        && isValidId(data.roomId)
+        && isValidId(data.seatId) && data.seatId.size() <= 80
+        && data.officeTitle is string && data.officeTitle.size() >= 1 && data.officeTitle.size() <= 120
+        && data.inviteeName is string && data.inviteeName.size() >= 1 && data.inviteeName.size() <= 80
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.createdByUid)
+        && (!('claimedByUid' in data) || isValidId(data.claimedByUid))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- COLLECTIONS ---
+
+    // 1. User profiles: Strict PII isolation, no blanket list
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && (
+          isAdmin() ||
+          (
+            request.auth.uid == userId
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'activeRoomId', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 2. Simulation Rooms: Shared state guarded by membership + atomic invite join
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId) && (request.auth.uid in existing().memberUids || isAdmin());
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && isValidRoom(incoming())
+        && incoming().roomId == roomId
+        && incoming().hostUid == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(roomId)
+        && isValidRoom(incoming())
+        && incoming().roomId == existing().roomId
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          // Tier 1 (Host or Member state synchronization)
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'countryName', 'cycleLabel', 'memberUids', 'stateSnapshot', 'updatedAt'])
+          ) ||
+          // Tier 2 (Joining room atomically via pending invite claim)
+          (
+            !(request.auth.uid in existing().memberUids)
+            && request.auth.uid in incoming().memberUids
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'stateSnapshot', 'lastClaimedInviteCode', 'updatedAt'])
+            && 'lastClaimedInviteCode' in incoming()
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode))
+            && get(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode)).data.status == 'pending'
+            && getAfter(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode)).data.status == 'accepted'
+            && getAfter(/databases/$(database)/documents/rooms/$(roomId)/invites/$(incoming().lastClaimedInviteCode)).data.claimedByUid == request.auth.uid
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(roomId) && (existing().hostUid == request.auth.uid || isAdmin());
+
+      // 2a. Archival News Database subcollection (Master Gate via parent room)
+      match /news/{articleId} {
+        allow get: if isSignedIn() && isValidId(articleId) && (isRoomMember(roomId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.roomId == roomId && isRoomMember(roomId);
+        allow create: if isSignedIn()
+          && isValidId(articleId)
+          && isValidNewsArchive(incoming())
+          && incoming().id == articleId
+          && incoming().roomId == roomId
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && isRoomMember(roomId);
+        allow update: if isSignedIn()
+          && isValidId(articleId)
+          && isValidNewsArchive(incoming())
+          && incoming().id == existing().id
+          && incoming().roomId == existing().roomId
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && isRoomMember(roomId)
+          && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'body', 'paragraphs', 'citedReferences'])
+          );
+        allow delete: if isSignedIn() && isValidId(articleId) && (isRoomHost(roomId) || isAdmin());
+      }
+
+      // 2b. National Laws subcollection (Master Gate via parent room)
+      match /laws/{lawId} {
+        allow get: if isSignedIn() && isValidId(lawId) && (isRoomMember(roomId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.roomId == roomId && isRoomMember(roomId);
+        allow create: if isSignedIn()
+          && isValidId(lawId)
+          && isValidNationalLaw(incoming())
+          && incoming().id == lawId
+          && incoming().roomId == roomId
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && isRoomMember(roomId);
+        allow update: if isSignedIn()
+          && isValidId(lawId)
+          && isValidNationalLaw(incoming())
+          && incoming().id == existing().id
+          && incoming().roomId == existing().roomId
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && isRoomMember(roomId)
+          && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progressPercent', 'summary', 'updatedByUid', 'updatedAt'])
+          );
+        allow delete: if isSignedIn() && isValidId(lawId) && (isRoomHost(roomId) || isAdmin());
+      }
+
+      // 2c. Room Invites subcollection (Master Gate + Terminal State Lock + Atomic Room Join)
+      match /invites/{inviteCode} {
+        // Targeted single-document get allows verified invited user to inspect pending invite before joining
+        allow get: if isSignedIn() && isValidId(inviteCode) && (isRoomMember(roomId) || existing().status == 'pending' || isAdmin());
+        // Outsiders cannot scrape/list all invites
+        allow list: if isSignedIn() && resource.data.roomId == roomId && resource.data.createdByUid == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(inviteCode)
+          && isValidRoomInvite(incoming())
+          && incoming().code == inviteCode
+          && incoming().roomId == roomId
+          && incoming().status == 'pending'
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isRoomMember(roomId);
+        allow update: if isSignedIn()
+          && isValidId(inviteCode)
+          && isValidRoomInvite(incoming())
+          && incoming().code == existing().code
+          && incoming().roomId == existing().roomId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (
+              // Terminal state lock: once accepted or revoked, non-admin updates are rejected
+              existing().status == 'pending' && (
+                // Action: Claim invite (atomic with adding self to room memberUids)
+                (
+                  incoming().status == 'accepted'
+                  && incoming().claimedByUid == request.auth.uid
+                  && request.auth.uid in getAfter(roomPath(roomId)).data.memberUids
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimedByUid', 'updatedAt'])
+                ) ||
+                // Action: Revoke invite by room member/creator
+                (
+                  incoming().status == 'revoked'
+                  && isRoomMember(roomId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                )
+              )
+            )
+          );
+        allow delete: if isSignedIn() && isValidId(inviteCode) && (isRoomHost(roomId) || isAdmin());
+      }
+    }
+  }
+}
